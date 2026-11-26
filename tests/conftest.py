@@ -50,7 +50,12 @@ def _ensure_database() -> None:
 def _reset_pg() -> None:
     with pg_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT gid FROM pg_prepared_xacts WHERE gid LIKE 'GX-%'")
+            # pg_prepared_xacts 是集群级视图，只回滚当前库的预备事务
+            cur.execute(
+                "SELECT x.gid FROM pg_prepared_xacts x"
+                " JOIN pg_database d ON d.datname = x.database"
+                " WHERE d.datname = current_database() AND x.gid LIKE 'GX-%'"
+            )
             gids = [r[0] for r in cur.fetchall()]
             for gid in gids:
                 cur.execute(f"ROLLBACK PREPARED '{gid}'")
@@ -93,6 +98,10 @@ def reset_each():
     # 用例后清理本用例可能遗留的预备事务，避免锁累积
     with pg_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT gid FROM pg_prepared_xacts WHERE gid LIKE 'GX-%'")
+            cur.execute(
+                "SELECT x.gid FROM pg_prepared_xacts x"
+                " JOIN pg_database d ON d.datname = x.database"
+                " WHERE d.datname = current_database() AND x.gid LIKE 'GX-%'"
+            )
             for (gid,) in cur.fetchall():
                 cur.execute(f"ROLLBACK PREPARED '{gid}'")

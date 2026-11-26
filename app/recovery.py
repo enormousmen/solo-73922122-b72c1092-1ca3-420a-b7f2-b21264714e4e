@@ -137,7 +137,8 @@ def fetch_pg_evidence(gxid: str) -> dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT gid, owner, database, prepared, transaction AS xid
-                     FROM pg_prepared_xacts WHERE gid = %s""",
+                     FROM pg_prepared_xacts
+                    WHERE gid = %s AND database = current_database()""",
                 (gxid,),
             )
             row = cur.fetchone()
@@ -220,7 +221,8 @@ def fetch_pg_evidence(gxid: str) -> dict[str, Any]:
 
             cur.execute(
                 """
-                SELECT gid FROM pg_prepared_xacts WHERE gid = %s
+                SELECT gid FROM pg_prepared_xacts
+                 WHERE gid = %s AND database = current_database()
                 UNION SELECT gxid FROM publish_order WHERE gxid = %s
                 UNION SELECT gxid FROM txn_commit_marker WHERE gxid = %s
                 UNION SELECT gxid FROM param_revision WHERE gxid = %s
@@ -364,7 +366,8 @@ def list_params() -> list[dict[str, Any]]:
                        (SELECT count(*) FROM publish_order o WHERE o.param_no = p.param_no) AS order_count,
                        (SELECT count(*) FROM pg_prepared_xacts x
                           JOIN publish_order o ON o.gxid = x.gid
-                         WHERE o.param_no = p.param_no) AS open_count
+                         WHERE o.param_no = p.param_no
+                           AND x.database = current_database()) AS open_count
                   FROM calibration_param p
                  ORDER BY p.param_no
                 """
@@ -394,7 +397,9 @@ def get_param(param_no: str) -> dict[str, Any] | None:
 
             cur.execute(
                 """SELECT o.gxid, o.intended_value, o.baseline_value, o.created_at,
-                          EXISTS(SELECT 1 FROM pg_prepared_xacts x WHERE x.gid = o.gxid) AS prepared
+                          EXISTS(SELECT 1 FROM pg_prepared_xacts x
+                                  WHERE x.gid = o.gxid
+                                    AND x.database = current_database()) AS prepared
                      FROM publish_order o WHERE o.param_no = %s
                     ORDER BY o.created_at DESC""",
                 (param_no,),
@@ -427,7 +432,8 @@ def search(q: str) -> dict[str, list[dict[str, Any]]]:
             params = [dict(zip(cols, r)) for r in cur.fetchall()]
 
             cur.execute(
-                """SELECT DISTINCT gid FROM pg_prepared_xacts WHERE gid ILIKE %s
+                """SELECT DISTINCT gid FROM pg_prepared_xacts
+                    WHERE gid ILIKE %s AND database = current_database()
                    UNION SELECT DISTINCT gxid FROM publish_order WHERE gxid ILIKE %s
                    UNION SELECT DISTINCT gxid FROM param_revision WHERE gxid ILIKE %s""",
                 (like, like, like),
@@ -450,22 +456,214 @@ def search(q: str) -> dict[str, list[dict[str, Any]]]:
     return {"params": params, "txns": txns}
 
 
-def list_transactions() -> list[dict[str, Any]]:
-    gxids: set[str] = set()
+# ------------------------------------------------------------------ 列表/查询
+
+# 队列刷新时 PG 侧固定执行的取证语句（条数与事务数量无关）。
+# 顺序很重要：预备事务最先读取；marker/revision 最后读取，
+# 配合 _stable_prepared_xacts 的“消失事务复检”，保证取证途中被库端提交的
+# 预备事务不会被误判成回滚/待核实（只能显示挂起或按已提交判定）。
+_BULK_SQL: tuple[str, ...] = (
+    # 1) 预备事务（只看当前库；pg_prepared_xacts 是集群级视图）。
+    #    锁明细不在队列页读取，详情页按需取证。
+    "SELECT gid, owner, database, prepared, transaction AS xid"
+    "  FROM pg_prepared_xacts WHERE database = current_database()",
+    # 2) 发布单（同一参数的多张发布单共用下面同一份参数当前值）
+    "SELECT gxid, param_no, intended_value, baseline_value, reason, created_at"
+    "  FROM publish_order",
+    # 3) 参数当前值：整次刷新只取这一份，供同一参数的全部发布单前像比对复用
+    "SELECT param_no, device_no, param_name, param_value, unit, version,"
+    "       updated_gxid, updated_at FROM calibration_param",
+    # 4) 提交标记：已提交的强证据
+    "SELECT gxid, committed_at FROM txn_commit_marker",
+    # 5) 修订记录：已提交的强证据
+    "SELECT gxid, param_no, param_value, created_at FROM param_revision",
+)
+
+
+def _rows_as_dicts(cur) -> list[dict[str, Any]]:
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _stable_prepared_xacts(cur, max_rounds: int = 5) -> list[dict[str, Any]]:
+    """连续两轮读到相同的预备事务集合才认为稳定，返回稳定轮的完整行。
+
+    若某事务恰好在刷新途中被库端 COMMIT/ROLLBACK PREPARED：
+    - 第一轮仍可见时它已计入“挂起”，本轮显示挂起符合规程；
+    - 仅在两轮之间消失时，调用方会按最新 marker/order 证据再判一次，
+      已提交者能看到提交标记 -> COMMITTED，绝不会落成 ROLLED_BACK/UNVERIFIED。
+    """
+    cur.execute(_BULK_SQL[0])
+    prev_rows = _rows_as_dicts(cur)
+    previous = {r["gid"] for r in prev_rows}
+    for _ in range(max_rounds):
+        cur.execute(_BULK_SQL[0])
+        rows = _rows_as_dicts(cur)
+        current = {r["gid"] for r in rows}
+        if current == previous:
+            return rows
+        prev_rows, previous = rows, current
+    return prev_rows
+
+
+def fetch_bulk_evidence() -> dict[str, dict[str, Any]]:
+    """一次队列刷新所需的全部 PG 证据。
+
+    无论队列里有多少事务：只新建 **1 个 PG 连接**、执行 **固定条数的查询**
+    （5 条主查询 + prepared 集合稳定化/复检的少量轮询），
+    不随事务条数增长。锁明细与等待者不在此读取，留给事务详情页按需查询。
+    返回以 gxid 为键的证据字典，结构与 ``fetch_pg_evidence`` 兼容（不含锁字段）。
+    """
     with pg_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT gid FROM pg_prepared_xacts")
-            gxids.update(r[0] for r in cur.fetchall())
-            cur.execute("SELECT gxid FROM publish_order")
-            gxids.update(r[0] for r in cur.fetchall())
-    gxids.update(d["gxid"] for d in sqlite_store.list_decisions())
-    gxids.update(r["gxid"] for r in sqlite_store.list_records())
+            prepared_rows = _stable_prepared_xacts(cur)
+            prepared_gxids = {r["gid"] for r in prepared_rows}
 
-    items = [inspect(g) for g in gxids]
-    # 未完结的排前面，再按创建时间/事务号倒序
-    done_prefix = ("DONE_",)
-    items.sort(key=lambda s: (s["state"].startswith(done_prefix), s.get("order", {}).get("created_at") or "", s["gxid"]), reverse=False)
-    items.sort(key=lambda s: s["state"].startswith(done_prefix))
+            cur.execute(_BULK_SQL[1])
+            orders = _rows_as_dicts(cur)
+            cur.execute(_BULK_SQL[2])
+            params = _rows_as_dicts(cur)
+            cur.execute(_BULK_SQL[3])
+            markers = _rows_as_dicts(cur)
+            cur.execute(_BULK_SQL[4])
+            revisions = _rows_as_dicts(cur)
+
+            # 复检：稳定化轮询之后再确认一次预备集合（保留完整行）。
+            # - 途中被收尾而消失：用刚读到的 marker/revision 证据判定，避免误报回滚；
+            # - 途中新挂起而出现：补 prepared 证据，按挂起判定，避免误报待核实。
+            cur.execute(_BULK_SQL[0])
+            final_rows = _rows_as_dicts(cur)
+            final_prepared = {r["gid"] for r in final_rows}
+
+    params_by_no = {p["param_no"]: p for p in params}
+    for p in params_by_no.values():
+        p["updated_at"] = _dt(p["updated_at"])
+
+    evidence: dict[str, dict[str, Any]] = {}
+
+    def _bucket(gxid: str) -> dict[str, Any]:
+        return evidence.setdefault(
+            gxid,
+            {
+                "prepared": None,
+                "order": None,
+                "param": None,
+                "marker": None,
+                "revision": None,
+                # 队列页不取证锁/等待者，详情页 inspect() 仍会按需读取
+                "locks": [],
+                "blocked_waiters": 0,
+                "pg_known_gxids": [gxid],
+            },
+        )
+
+    for p in orders:
+        p["created_at"] = _dt(p["created_at"])
+        bucket = _bucket(p["gxid"])
+        bucket["order"] = p
+        # 同一参数的多张发布单复用同一份当前值（整次刷新只查一次参数表）
+        bucket["param"] = params_by_no.get(p["param_no"])
+
+    for m in markers:
+        bucket = _bucket(m["gxid"])
+        bucket["marker"] = {"gxid": m["gxid"], "committed_at": _dt(m["committed_at"])}
+
+    for r in revisions:
+        bucket = _bucket(r["gxid"])
+        bucket["revision"] = {
+            "gxid": r["gxid"],
+            "param_no": r["param_no"],
+            "param_value": r["param_value"],
+            "created_at": _dt(r["created_at"]),
+        }
+
+    def _prepared_view(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "gid": row["gid"],
+            "owner": row["owner"],
+            "database": row["database"],
+            "prepared": _dt(row["prepared"]),
+            "xid": int(row["xid"]) if row["xid"] is not None else None,
+        }
+
+    prepared_by_gxid = {r["gid"]: _prepared_view(r) for r in prepared_rows}
+    final_by_gxid = {r["gid"]: _prepared_view(r) for r in final_rows}
+    for gxid in prepared_gxids:
+        _bucket(gxid)["prepared"] = prepared_by_gxid[gxid]
+
+    # 途中被收尾、最终已不在预备集合的事务：按已读到的最新证据判定。
+    # marker/revision 已在消失前最后一轮之后读取，已提交者必然可见。
+    for gxid in prepared_gxids - final_prepared:
+        bucket = evidence.get(gxid)
+        if bucket is None:
+            continue
+        if bucket["marker"] or bucket["revision"]:
+            bucket["prepared"] = None  # 强证据齐全 -> 按 COMMITTED 判定
+        else:
+            # 既可能是回滚，也可能提交与取证交错；保持“挂起”显示，
+            # 下一次刷新再反映库端已完成的操作，绝不臆断回滚/待核实。
+            bucket["prepared"] = prepared_by_gxid[gxid]
+
+    # 稳定化之后、复检之前才新挂起的事务（final 有、stable 无）：
+    # 刷新结束时它确实仍是预备事务，补 prepared 证据按“挂起”判定，
+    # 不能因为缺 prepared 字段而误报待核实/回滚。
+    for gxid in final_prepared - prepared_gxids:
+        _bucket(gxid)["prepared"] = final_by_gxid[gxid]
+
+    return evidence
+
+
+def list_transactions() -> list[dict[str, Any]]:
+    """首页恢复队列：判定/排序与单事务 ``inspect`` 完全一致，但取证成本与事务条数无关。
+
+    - gxid 来源：PG 预备事务/发布单 + 协调决定库 + 网页登记簿（仅有决定或仅有登记也列出）；
+    - 新建 PG 连接数、PG 查询数均为固定值，不随事务条数变化；
+    - 锁明细、审计事件不随队列读取，进事务详情页时才按需 ``inspect``；
+    - 登记簿已有结论的按登记显示（沿用 classify 的 record 优先规则）。
+    """
+    decisions = {d["gxid"]: d for d in sqlite_store.list_decisions()}
+    records = {r["gxid"]: r for r in sqlite_store.list_records()}
+    evidence = fetch_bulk_evidence()
+
+    # PG 侧 gxid 全部来自批量取证结果（预备事务/发布单/标记/修订），
+    # 与 SQLite 决定、登记簿并集；仅有决定或仅有登记的事务也会列出。
+    gxids: set[str] = set(evidence) | set(decisions) | set(records)
+    if not gxids:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for gxid in gxids:
+        # 仅有 SQLite 决定/登记、PG 中查无任何痕迹时，给一个空证据桶，
+        # classify 仍会依据 decision/record 给出 NOT_FOUND/已登记等结论。
+        ev = evidence.get(gxid) or {
+            "prepared": None,
+            "order": None,
+            "param": None,
+            "marker": None,
+            "revision": None,
+            "locks": [],
+            "blocked_waiters": 0,
+            "pg_known_gxids": [],
+        }
+        verdict = classify(ev, decisions.get(gxid), records.get(gxid))
+        items.append(
+            {
+                "gxid": gxid,
+                **verdict,
+                "decision": decisions.get(gxid),
+                "record": records.get(gxid),
+                **ev,
+            }
+        )
+
+    # 未完结的排前面，再按发布单创建时间、事务号排序（沿用原判定与排序）。
+    items.sort(
+        key=lambda s: (
+            s["state"].startswith("DONE_"),
+            (s.get("order") or {}).get("created_at") or "",
+            s["gxid"],
+        )
+    )
     return items
 
 

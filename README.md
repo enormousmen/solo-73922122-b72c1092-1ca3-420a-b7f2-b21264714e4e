@@ -35,6 +35,33 @@ COMMIT/ABORT 决定**收尾 PostgreSQL 的预备事务；当网页自己还没�
 
 ---
 
+## 1.5 首页恢复队列如何快速刷新（与事务条数无关）
+
+值班交班时从首页恢复队列找未办完的参数发布。队列刷新（`recovery.list_transactions`）
+不再对每个事务单独开连接取证，而是一次批量取证：
+
+- **新建 PG 连接数恒为 1、PG 查询数恒定**（预备集合稳定化轮询 + 5 条全量取证 + 1 次复检），
+  与队列里的事务条数无关；25 个事务时实测仍是 1 连接 / 7 次查询（旧实现为 25 连接 / 170 次查询）。
+- 5 条全量取证分别是：`pg_prepared_xacts`、`publish_order`、`calibration_param`、
+  `txn_commit_marker`、`param_revision`，均为全表级只读查询，没有按事务号的 N 次往返。
+- **同一参数的多张发布单，整次刷新只用一份当前值**：`calibration_param` 只查一次，
+  同一 `param_no` 的发布单前像比对复用同一个参数对象。
+- **锁明细、阻塞等待者、审计事件不随队列加载**，只在事务详情页（`/txn/{gxid}`）按需 `inspect` 读取。
+- 沿用既有判定（`classify`）与排序：未完结在前、再按发布单创建时间与事务号；
+  只有协调决定或只有网页登记的事务也列出，有登记就按登记簿显示。
+- **取证途中被库端提交/回滚的一致性**：`pg_prepared_xacts` 不走 MVCC 快照（库端提交后立即消失），
+  因此刷新先做预备集合稳定化轮询、读完 marker/revision 后再复检一次集合；
+  对“刷新前已挂起、途中被收尾”的事务——已提交者按 marker/revision 判 COMMITTED，
+  无提交标记者保持“挂起”显示等下一次刷新，**绝不误报回滚或待核实**；
+  对“稳定化之后、复检之前才新挂起”的事务，复检补 prepared 证据按挂起判定，同样不误报。
+  再次刷新会反映已经完成的库端操作和网页登记。
+- **只认当前数据库的预备事务**：`pg_prepared_xacts` 是集群级视图，所有相关查询都加
+  `database = current_database()` 过滤，其他库的预备事务不会串入本库队列（本网页也无权收尾外库事务）。
+
+可在测试库上用 `python3 scripts/query_count_check.py` 核对不同事务条数下的连接/查询数。
+
+---
+
 ## 2. 目录结构
 
 ```
@@ -46,12 +73,14 @@ app/
   config.py                 环境变量配置
   pgdb.py                   PG 连接、等待就绪、幂等建表
   sqlite_store.py           协调决定库 + 网页登记簿/审计事件
-  recovery.py               取证、状态分类、收尾/补登记/冲突/人工核实、锁演示
+  recovery.py               取证、状态分类、收尾/补登记/冲突/人工核实、锁演示、队列批量取证
   sample.py                 内置参数发布流程 + 8 种中断现场构造
   coord_cli.py              协调端命令行：向 SQLite 写 COMMIT/ABORT 决定
   templates/ static/        服务端渲染页面
 scripts/e2e_check.py        纯标准库 HTTP 端到端核对（含可选崩溃/重启流程）
+scripts/query_count_check.py 队列刷新成本核对：不同事务条数下连接/查询数恒定
 tests/test_recovery.py      pytest + TestClient，12 个关键场景
+tests/test_queue.py         队列批量取证：成本恒定、单份当前值、途中提交不误报等 8 个用例
 ```
 
 两个 SQLite 库分开挂载，语义不同：
@@ -145,19 +174,32 @@ TEST_DATABASE_URL='postgresql://.../caltest' python3 -m pytest -q
 - 8 种一键中断现场：有决定提交/回滚、无决定待确认、库端已提交/已回滚但未登记、两种决定-事实冲突、证据不足待核实。
 - 收尾、证据补登记、冲突登记、人工核实、无决定时人工补录并收尾；全链路幂等与并发串行化。
 - 崩溃演示开关（`os._exit(42)`，恰在 PG 收尾后、SQLite 登记前），配合 Compose `restart` 演示重启恢复。
-- `scripts/e2e_check.py` 与 `tests/test_recovery.py`。
+- 首页恢复队列批量取证（见 1.5 节）：刷新的新建 PG 连接数与查询数与事务条数无关（恒 1 连接/7 查询）、
+  同参数整次刷新一份当前值、锁明细与审计事件详情页按需读取、取证途中提交不误报。
+- `scripts/e2e_check.py`、`scripts/query_count_check.py` 与 `tests/test_recovery.py`、`tests/test_queue.py`。
 
 ### 已在本环境实际试跑
 
 本环境**没有 Docker 守护进程/CLI**，因此用 PyPI 上的 `pgserver` 内置 PostgreSQL 16.2
 （与 `postgres:16` 大版本一致）+ 本机 uvicorn 做了等价实测：
 
-- `python3 -m pytest -v`：**12 passed**（每次用一次性全新 PG 实例复跑亦通过）。
-  覆盖：全部页面渲染、无决定保留事务与锁并拒绝收尾、人工提交/回滚、按决定收尾、
-  重复办理参数不变、6 线程并发收尾恰好 1 次生效、提交/回滚未登记的证据补登记、
-  两种冲突、待核实与人工结论、锁探测不改数据。
+- `python3 -m pytest -v`（沙箱内跳过受跨进程信号限制的锁演示用例 1 个）：
+  **21 passed / 1 deselected**——原 `test_recovery.py` 11 个场景全绿，
+  新增 `test_queue.py` 10 个用例全绿，覆盖：刷新成本与事务条数无关、锁/审计不随队列加载、
+  仅有决定/仅有登记也列出且有登记按登记显示、同参数单份当前值、取证途中提交/回滚/新挂起不误报、
+  其他数据库的预备事务不串入当前库队列、再次刷新反映库端与网页已完成操作、首页渲染包含全部 gxid。
+- **查询/连接数实测**（`scripts/query_count_check.py`，同库混合 8 种现场）：
+  事务条数 1/5/10/25 时，一次首页刷新始终 **新建 1 个 PG 连接、7 次查询、`calibration_param` 只扫描 1 次**；
+  同数据集下旧实现（逐事务 `inspect`）为 **25 个连接、170 次查询**，新实现成本不随事务条数增长。
+- **取证途中提交/回滚真实并发专项**（不打桩：刷新线程与另一连接的
+  `COMMIT/ROLLBACK PREPARED` 真实交错，各观测 16/20 次刷新）：
+  COMMIT 路线状态只出现 `OPEN_COMMIT → RECONCILE_COMMIT`，
+  ROLLBACK 路线只出现 `OPEN_ABORT → RECONCILE_ABORT`，
+  全程无 `UNVERIFIED`/冲突/反向结论误报；再次刷新得到正确最终状态。
 - 真实 HTTP 端到端 `scripts/e2e_check.py`（对本机 uvicorn，不含 `--crash-flow` 轮询）：
   **49 项断言全部通过**（8 种现场文案、所有表单动作与 PRG 跳转、幂等提示、搜索、锁演示 303）。
+  另做首页队列 HTTP 专项：构造样例后首页可见、未完结在前、办理后再刷新显示 `DONE_*` 且后排、
+  首页不含锁明细而详情页按需展示锁——全部通过。
   带 `--crash-flow` 实跑时，“构造崩溃样例 + 收尾请求确实触发 `os._exit(42)`/连接中断”通过，
   但本沙箱里守护脚本第二次拉起的 uvicorn 卡在启动期（沙箱跨进程信号受限、早期失控探测进程堆积所致，
   见下条环境说明），因此“轮询等同一个 HTTP 服务复活”的 4 项在本机未通过；这不是应用判定逻辑问题。
@@ -171,6 +213,8 @@ TEST_DATABASE_URL='postgresql://.../caltest' python3 -m pytest -q
   唤醒在“跨 Shell 调用遗留”的实例上偶发失效（普通 Docker/Linux 不存在该限制）。
   因此代码把并发串行化放在 SQLite 写事务上，并给锁演示加了客户端硬超时；
   锁阻塞事实通过 `pg_locks/pg_stat_activity` 与 pytest 的 `55P03/客户端超时` 双路径验证。
+  本次实测中 `test_lock_demo_reports_free_or_locked` 因该环境限制（lock_timeout 信号不触发、
+  残留等锁后端无法被终止）被显式 deselect，应用逻辑未改动，Docker/Linux 下应正常通过。
 
 ### 未完成 / 需在有 Docker 的机器上补验
 
